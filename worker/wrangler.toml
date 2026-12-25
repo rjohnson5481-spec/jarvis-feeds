@@ -1,0 +1,11 @@
+# Jarvis Feeds gate Worker.
+# FEED_READ_SECRET is a Worker secret, set with:
+#   wrangler secret put FEED_READ_SECRET
+# Never write the secret into this file or anywhere else in the repo.
+name = "jarvis-feeds-gate"
+main = "worker.js"
+compatibility_date = "2026-12-20"
+
+[[r2_buckets]]
+binding = "FEED_BUCKET"
+bucket_name = "jarvis-feeds"
