@@ -1,5 +1,5 @@
 name: Jarvis Feeds Service
-version: "0.1.1"
+version: "0.1.2"
 slug: jarvis_feeds
 description: >-
   Fetch, transform, and publish for Jarvis One: pulls the 8 Wyze Bridge
