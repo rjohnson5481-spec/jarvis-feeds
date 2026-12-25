@@ -27,6 +27,7 @@ Access notes:
     are skipped with a warning and the pull side keeps running.
 """
 
+import concurrent.futures
 import json
 import os
 import signal
@@ -97,6 +98,7 @@ DEFAULT_OPTIONS = {
     "day_window_end": "22:00",
     "house_interval_seconds": 300,
     "weather_interval_seconds": 900,
+    "history_retention_seconds": 3600,
 }
 
 STOP = False
@@ -209,6 +211,39 @@ class R2Store:
     def put_json(self, key, payload):
         return self.put(key, json.dumps(payload).encode("utf-8"), "application/json")
 
+    def list_keys(self, prefix):
+        """All keys under a prefix, following pagination. Returns [] when
+        the store is disabled, and None when the listing itself failed —
+        callers must treat None as 'unknown', never as 'empty'."""
+        if not self.enabled:
+            return []
+        keys = []
+        try:
+            token = None
+            while True:
+                kwargs = {"Bucket": self.bucket, "Prefix": prefix}
+                if token:
+                    kwargs["ContinuationToken"] = token
+                page = self._client.list_objects_v2(**kwargs)
+                keys.extend(obj["Key"] for obj in page.get("Contents", []))
+                if not page.get("IsTruncated"):
+                    return keys
+                token = page.get("NextContinuationToken")
+        except Exception as exc:  # pruning must never crash the loop
+            log(f"R2 list {prefix} failed: {exc}")
+            return None
+
+    def delete(self, key):
+        """Returns True only when the object was actually deleted."""
+        if not self.enabled:
+            return False
+        try:
+            self._client.delete_object(Bucket=self.bucket, Key=key)
+            return True
+        except Exception as exc:
+            log(f"R2 delete {key} failed: {exc}")
+            return False
+
 
 # --------------------------------------------------------------------------
 # Camera module
@@ -242,6 +277,12 @@ class CameraTracker:
         self.state = {
             key: {"fail_streak": 0, "last_success": None, "bytes": 0} for key, _ in CAMERAS
         }
+        # Retained history epochs per camera. Starts empty at boot even
+        # though the bucket may already hold frames from a previous run:
+        # the manifest's history reflects what this run has published and
+        # pruned (each prune pass re-syncs it from the bucket listing),
+        # which is acceptable for v1.
+        self.history = {key: set() for key, _ in CAMERAS}
 
     def record_success(self, key, size):
         entry = self.state[key]
@@ -251,6 +292,15 @@ class CameraTracker:
 
     def record_failure(self, key):
         self.state[key]["fail_streak"] += 1
+
+    def record_history(self, key, epoch):
+        self.history[key].add(epoch)
+
+    def set_history(self, key, epochs):
+        """Replace a camera's retained-history set after a prune pass —
+        the bucket listing is the ground truth, so this also drops any
+        epochs the prune found already gone."""
+        self.history[key] = set(epochs)
 
     def ok_count(self):
         return sum(1 for e in self.state.values() if e["fail_streak"] == 0)
@@ -264,34 +314,89 @@ class CameraTracker:
                     "fail_streak": entry["fail_streak"],
                     "last_success": entry["last_success"],
                     "bytes": entry["bytes"],
+                    "history": sorted(self.history[key]),
                 }
                 for key, entry in self.state.items()
             },
         }
 
 
-def run_camera_cycle(ha, store, tracker):
-    for key, entity_id in CAMERAS:
-        try:
-            data = ha.get_bytes(f"/camera_proxy/{entity_id}", timeout=30)
-            # camera_proxy can return an error page with a 200 in odd states;
-            # insist on a real JPEG before it counts as a still.
-            if len(data) < 1000 or not data.startswith(b"\xff\xd8"):
-                raise ValueError(f"response was not a JPEG ({len(data)} bytes)")
-            if key == ROTATE_CCW_KEY:
-                data = rotate_ccw(data)
-            if store.put(f"cameras/{key}.jpg", data, "image/jpeg"):
-                tracker.record_success(key, len(data))
-            elif store.enabled:
-                tracker.record_failure(key)
+def _pull_camera(ha, store, key, entity_id):
+    """One camera's pull, executed in a worker thread. Returns
+    (size, history_epoch) on success — history_epoch is None when the
+    archive copy did not land or R2 is disabled. Raises on a failed pull.
+    Never touches the tracker: the main thread records outcomes as
+    futures complete, so tracker state needs no locking. (The shared
+    boto3 client is thread-safe for API calls.)"""
+    data = ha.get_bytes(f"/camera_proxy/{entity_id}", timeout=30)
+    # camera_proxy can return an error page with a 200 in odd states;
+    # insist on a real JPEG before it counts as a still.
+    if len(data) < 1000 or not data.startswith(b"\xff\xd8"):
+        raise ValueError(f"response was not a JPEG ({len(data)} bytes)")
+    if key == ROTATE_CCW_KEY:
+        data = rotate_ccw(data)
+    if not store.put(f"cameras/{key}.jpg", data, "image/jpeg"):
+        if store.enabled:
+            # put() already logged the underlying R2 error.
+            raise RuntimeError("latest still did not land in R2")
+        # R2 not configured yet: the pull worked, only the publish is
+        # pending. Count it as a success so health stays honest.
+        return len(data), None
+    epoch = int(time.time())
+    if store.put(f"cameras/{key}/history/{epoch}.jpg", data, "image/jpeg"):
+        return len(data), epoch
+    return len(data), None
+
+
+def prune_history(store, tracker, options):
+    """Rolling history window: delete archive frames older than the
+    retention limit and sync each camera's manifest history to what the
+    bucket actually holds. Housekeeping only — a failed listing skips
+    that camera this pass, and nothing here is ever fatal."""
+    if not store.enabled:
+        return
+    cutoff = int(time.time()) - int(options["history_retention_seconds"])
+    for key, _entity_id in CAMERAS:
+        prefix = f"cameras/{key}/history/"
+        object_keys = store.list_keys(prefix)
+        if object_keys is None:
+            continue  # listing failed (already logged); try again next cycle
+        retained = []
+        for object_key in object_keys:
+            filename = object_key[len(prefix):]
+            stem = filename[:-4] if filename.endswith(".jpg") else ""
+            if not stem.isdigit():
+                continue  # not one of our archive frames; leave it alone
+            epoch = int(stem)
+            if epoch < cutoff:
+                store.delete(object_key)
             else:
-                # R2 not configured yet: the pull worked, only the publish
-                # is pending. Count it as a success so health stays honest.
-                tracker.record_success(key, len(data))
-        except Exception as exc:
-            tracker.record_failure(key)
-            streak = tracker.state[key]["fail_streak"]
-            log(f"camera {key} failed (streak {streak}): {exc}")
+                retained.append(epoch)
+        tracker.set_history(key, retained)
+
+
+def run_camera_cycle(ha, store, tracker, options):
+    # All cameras pull concurrently — a slow or dead camera no longer
+    # serializes against the rest. Outcomes are recorded here in the
+    # main thread as futures complete.
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(CAMERAS)) as pool:
+        futures = {
+            pool.submit(_pull_camera, ha, store, key, entity_id): key
+            for key, entity_id in CAMERAS
+        }
+        for future in concurrent.futures.as_completed(futures):
+            key = futures[future]
+            try:
+                size, history_epoch = future.result()
+            except Exception as exc:
+                tracker.record_failure(key)
+                streak = tracker.state[key]["fail_streak"]
+                log(f"camera {key} failed (streak {streak}): {exc}")
+                continue
+            tracker.record_success(key, size)
+            if history_epoch is not None:
+                tracker.record_history(key, history_epoch)
+    prune_history(store, tracker, options)
     store.put_json("cameras/manifest.json", tracker.manifest())
     ok = tracker.ok_count()
     log(f"camera cycle done: {ok}/{len(CAMERAS)} ok")
@@ -441,34 +546,40 @@ def main():
         now = time.monotonic()
         ran_something = False
 
+        # Each module's next run is scheduled from the cycle's START, so
+        # the interval is the true period: a cycle that overruns its
+        # interval simply starts the next one immediately.
         if now >= next_due["cameras"]:
             ran_something = True
+            cycle_start = time.monotonic()
             try:
-                run_camera_cycle(ha, store, tracker)
+                run_camera_cycle(ha, store, tracker, options)
                 post_health(ha, tracker, now_iso(), last_house_push, last_weather_push)
             except Exception as exc:
                 log(f"camera cycle crashed: {exc}")
-            next_due["cameras"] = time.monotonic() + camera_interval(options)
+            next_due["cameras"] = cycle_start + camera_interval(options)
 
         if now >= next_due["house"]:
             ran_something = True
+            cycle_start = time.monotonic()
             try:
                 pushed_at = run_house_cycle(ha, store)
                 if pushed_at:
                     last_house_push = pushed_at
             except Exception as exc:
                 log(f"house cycle crashed: {exc}")
-            next_due["house"] = time.monotonic() + int(options["house_interval_seconds"])
+            next_due["house"] = cycle_start + int(options["house_interval_seconds"])
 
         if now >= next_due["weather"]:
             ran_something = True
+            cycle_start = time.monotonic()
             try:
                 pushed_at = run_weather_cycle(store)
                 if pushed_at:
                     last_weather_push = pushed_at
             except Exception as exc:
                 log(f"weather cycle crashed: {exc}")
-            next_due["weather"] = time.monotonic() + int(options["weather_interval_seconds"])
+            next_due["weather"] = cycle_start + int(options["weather_interval_seconds"])
 
         if not ran_something:
             sleep_until(min(next_due.values()))
