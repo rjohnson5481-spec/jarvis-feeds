@@ -9,6 +9,8 @@
 // Path map (everything else is 404):
 //   /  or  /manifest        -> cameras/manifest.json
 //   /cameras/<key>.jpg      -> cameras/<key>.jpg
+//   /cameras/<key>/history/<epoch>.jpg
+//                           -> cameras/<key>/history/<epoch>.jpg
 //   /house                  -> house/house.json
 //   /weather                -> weather/weather.json
 
@@ -23,12 +25,21 @@ function keyForPath(pathname) {
   if (Object.prototype.hasOwnProperty.call(STATIC_ROUTES, pathname)) {
     return STATIC_ROUTES[pathname];
   }
+  // Archive frames: /cameras/<key>/history/<epoch>.jpg, epoch digits only.
+  const history = pathname.match(/^\/cameras\/([a-z0-9-]+)\/history\/(\d+)\.jpg$/);
+  if (history) {
+    return `cameras/${history[1]}/history/${history[2]}.jpg`;
+  }
   // Camera keys are lowercase words and dashes (garage-cam, nuggz-crate-cam).
   const camera = pathname.match(/^\/cameras\/([a-z0-9-]+)\.jpg$/);
   if (camera) {
     return `cameras/${camera[1]}.jpg`;
   }
   return null;
+}
+
+function isHistoryKey(key) {
+  return /^cameras\/[a-z0-9-]+\/history\/\d+\.jpg$/.test(key);
 }
 
 export default {
@@ -54,12 +65,16 @@ export default {
     const headers = new Headers();
     object.writeHttpMetadata(headers);
     headers.set("etag", object.httpEtag);
-    // Stills change every minute, so a short cache is safe and saves reads;
+    // History frames are immutable once written — cache them hard. Latest
+    // stills change every cycle, so a short cache is safe and saves reads;
     // JSON is the freshness signal for readers and the watchdog — no-store.
-    headers.set(
-      "Cache-Control",
-      key.endsWith(".jpg") ? "public, max-age=20" : "no-store",
-    );
+    let cacheControl = "no-store";
+    if (isHistoryKey(key)) {
+      cacheControl = "public, max-age=3600";
+    } else if (key.endsWith(".jpg")) {
+      cacheControl = "public, max-age=20";
+    }
+    headers.set("Cache-Control", cacheControl);
     headers.set("X-Robots-Tag", "noindex");
 
     return new Response(object.body, { headers });
