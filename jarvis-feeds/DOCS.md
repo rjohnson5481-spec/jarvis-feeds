@@ -5,9 +5,12 @@ Moves the Jarvis One fetch tier off agent-run jobs and into Home Assistant
 and exercises no judgment:
 
 - **Cameras** — pulls stills for the 8 Wyze Bridge cameras through HA's
-  `camera_proxy`, rotates the Nuggz Crate Cam 90° counterclockwise (it is
-  mounted sideways), and uploads each still plus a `manifest.json` health
-  manifest to Cloudflare R2.
+  `camera_proxy` (all 8 concurrently), rotates the Nuggz Crate Cam 90°
+  counterclockwise (it is mounted sideways), and uploads each still plus a
+  `manifest.json` health manifest to Cloudflare R2. Each still is also
+  archived under `cameras/<key>/history/<epoch>.jpg` and pruned after
+  `history_retention_seconds` (default one hour), giving Jarvis a rolling
+  frame loop per camera; the manifest lists the retained frame epochs.
 - **House** — uploads the thermostat and garage temperature/humidity states.
 - **Weather** — fetches NWS alerts (Grand Forks), METARs (KGFK, KBJI, KRDR),
   and the Open-Meteo 10-day forecast, and uploads the raw payloads untouched.
@@ -33,6 +36,10 @@ nothing in the bucket is publicly reachable.
 | `day_window_end` | `22:00` | Day window end (America/Chicago) |
 | `house_interval_seconds` | `300` | House-state cadence |
 | `weather_interval_seconds` | `900` | Weather cadence |
+| `history_retention_seconds` | `3600` | How long archived camera frames are kept |
+
+All intervals are measured from the start of each cycle, so the configured
+cadence is the true period even when a cycle runs long.
 
 With the R2 options blank the add-on still runs and pulls — it just skips
 uploads and logs a warning — so it can be installed before the Cloudflare
