@@ -1,0 +1,40 @@
+name: Jarvis Feeds Service
+version: "0.1.0"
+slug: jarvis_feeds
+description: >-
+    Fetch, transform, and publish for Jarvis One: pulls the 8 Wyze Bridge
+      camera stills, house states, and raw weather payloads from Home Assistant
+      and pushes them to a private Cloudflare R2 feed bucket.
+    arch:
+      - aarch64
+      - amd64
+      - armv7
+    startup: services
+    boot: auto
+    init: false
+    # The service talks to HA Core only through the Supervisor proxy
+    # (http://supervisor/core/api) with the Supervisor-injected token.
+    homeassistant_api: true
+    options:
+      r2_account_id: ""
+      r2_access_key_id: ""
+      r2_secret_access_key: ""
+      r2_bucket: jarvis-feeds
+      camera_interval_day_seconds: 60
+      camera_interval_night_seconds: 300
+      day_window_start: "07:00"
+      day_window_end: "22:00"
+      house_interval_seconds: 300
+      weather_interval_seconds: 900
+    schema:
+      r2_account_id: str
+      r2_access_key_id: str
+      r2_secret_access_key: password
+      r2_bucket: str
+      camera_interval_day_seconds: int
+      camera_interval_night_seconds: int
+      day_window_start: str
+      day_window_end: str
+      house_interval_seconds: int
+      weather_interval_seconds: int
+    
